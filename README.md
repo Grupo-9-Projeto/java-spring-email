@@ -1,17 +1,63 @@
-# Argos — Serviço de Cadastro e Notificação de Usuários (Java/Spring Boot)
+# java-spring-email · Cadastro e envio de token de acesso do Argos
 
-Microsserviço responsável pelo **cadastro de usuários** do sistema Argos e pelo **envio do token de verificação de acesso** por e-mail. Faz parte do ecossistema Argos, que também inclui:
+Microsserviço em **Java / Spring Boot** do projeto **Argos**. Ele recebe o pedido de criação de um usuário, **gera um token de acesso**, grava o usuário como pendente na tabela `usuario` do banco `argos_db` e **envia o token por e-mail**. Com o token em mãos, a pessoa conclui o próprio cadastro no site.
 
-- [`site-institucional`](https://github.com/Grupo-9-Projeto/site-institucional) — front-end institucional/dashboard
-- [`web-data-viz`](https://github.com/Grupo-9-Projeto/web-data-viz) — camada de visualização de dados
+Faz parte do ecossistema Argos:
+
+- [`site-institucional`](https://github.com/Grupo-9-Projeto/site-institucional): front-end, onde a pessoa digita o token para concluir o cadastro.
+- [`web-data-viz`](https://github.com/Grupo-9-Projeto/web-data-viz): back-end da plataforma. **É ele quem chama este serviço** e quem valida o token no cadastro.
+- [`java-jira`](https://github.com/Grupo-9-Projeto/java-jira): serviço de alertas e chamados no Jira (não se comunica diretamente com este).
+
+---
+
+## Sumário
+
+1. [Visão geral](#1-visão-geral)
+2. [Stack técnica](#2-stack-técnica)
+3. [Estrutura de pacotes](#3-estrutura-de-pacotes)
+4. [Modelo de dados](#4-modelo-de-dados)
+5. [API REST](#5-api-rest)
+6. [Serviço de e-mail](#6-serviço-de-e-mail-emailservice)
+7. [Configuração](#7-configuração)
+8. [Como executar](#8-como-executar)
+9. [Docker](#9-docker)
+10. [Problemas comuns](#10-problemas-comuns)
+11. [Pontos em aberto e dívidas técnicas](#11-pontos-em-aberto-e-dívidas-técnicas)
+12. [Repositórios relacionados](#12-repositórios-relacionados)
 
 ---
 
 ## 1. Visão geral
 
-Este serviço expõe um único fluxo de negócio: **criação de um novo usuário associado a uma empresa e a um gestor**, seguido do **envio automático de um token de verificação por e-mail**. O token gerado é obrigatório para que o usuário conclua seu cadastro no sistema — ele é a credencial que confirma que o e-mail informado pertence de fato ao destinatário e libera o acesso à plataforma.
+| | |
+|---|---|
+| **O que faz** | Cria um usuário pendente, gera um token e envia o token por e-mail |
+| **Entrada** | `POST /usuarios/criar-usuario` |
+| **Saída** | Registro na tabela `usuario` e e-mail enviado por SMTP (Gmail) |
+| **Quem chama** | `web-data-viz`, nos fluxos de convite de gerente e de analista |
+| **Porta** | `3333` (`server.port`) |
+| **Banco** | MySQL `argos_db`, a mesma tabela `usuario` usada pelo `web-data-viz` |
 
-O serviço **não expõe (ainda) um endpoint de confirmação/validação do token** — apenas a geração, persistência e o envio. A etapa de confirmação do cadastro a partir do token é uma responsabilidade a ser implementada (ver seção [8. Pontos em aberto](#8-pontos-em-aberto-e-dívidas-técnicas)).
+### O fluxo de convite, do começo ao fim
+
+```
+super / gerente (site) ──► web-data-viz ──► java-spring-email (este serviço)
+                                                  │
+                                                  ├─ grava usuário pendente + token na tabela usuario
+                                                  └─ envia e-mail com o token ──► pessoa convidada
+                                                                                        │
+ site (cadastro.html) ◄────────── digita nome, senha e token ◄──────────────────────────┘
+        │
+        ▼
+ web-data-viz  POST /usuarios/cadastrar  (confere e-mail + token, grava nome e senha, apaga o token)
+```
+
+1. Um **super** convida um gerente (`/usuarios/cadastrar_gerente`) ou um **gerente** convida um analista (`/funcionarios/criar_funcionario`). O `web-data-viz` verifica se o e-mail já existe e chama este serviço em `http://localhost:3333/usuarios/criar-usuario`.
+2. Este serviço grava o usuário com o token e dispara o e-mail.
+3. A pessoa recebe o e-mail, abre a tela de cadastro do site e informa nome, senha e o token.
+4. O `web-data-viz` confere e-mail e token na tabela `usuario`, grava nome e senha, ativa a conta e apaga o token.
+
+**Este serviço não valida o token.** Ele só gera, grava e envia. A validação é feita pelo `web-data-viz` (passo 4).
 
 ---
 
@@ -21,65 +67,79 @@ O serviço **não expõe (ainda) um endpoint de confirmação/validação do tok
 |---|---|
 | Linguagem | Java 21 |
 | Framework | Spring Boot 4.1.1 (`spring-boot-starter-parent`) |
-| Web | `spring-boot-starter-web` / `spring-boot-starter-webmvc` |
+| Web | `spring-boot-starter-webmvc` (o `pom.xml` também declara `spring-boot-starter-web`) |
 | Persistência | `spring-boot-starter-data-jpa` (Hibernate) |
 | Banco de dados | MySQL (`mysql-connector-j`) |
 | E-mail | `spring-boot-starter-mail` + Jakarta Mail API (`jakarta.mail.*`) |
+| Desenvolvimento | `spring-boot-devtools` |
 | Boilerplate | Lombok (`@Getter`, `@Setter`, `@NoArgsConstructor`) |
-| Build | Maven (`mvnw`) |
-| Testes | `spring-boot-starter-test`, `spring-boot-starter-data-jpa-test`, `spring-boot-starter-webmvc-test`, `spring-boot-starter-mail-test` |
+| Build | Maven (wrapper incluso: `mvnw` / `mvnw.cmd`) |
+| Testes | `spring-boot-starter-test` e variantes (`data-jpa`, `webmvc`, `mail`); hoje só existe o teste de contexto |
+| Container | Dockerfile em duas etapas (`maven:3.9.9-amazoncorretto-21` e `amazoncorretto:21-alpine`) |
 
 ---
 
 ## 3. Estrutura de pacotes
 
 ```
-com.argos
-├── ArgosApplication.java        # entry point (@SpringBootApplication)
-├── controller
-│   └── UsuarioController.java   # camada REST
-├── dtos
-│   └── UsuarioRequest.java      # DTO de entrada (payload da API)
-├── entity
-│   └── Usuario.java             # entidade JPA / tabela `usuario`
-├── repository
-│   └── UsuarioRepository.java   # JpaRepository<Usuario, Long>
-└── service
-    ├── UsuarioService.java      # regra de negócio de criação + geração de token
-    └── EmailService.java        # montagem e disparo do e-mail via SMTP
+java-spring-email/
+├── Dockerfile / .dockerignore
+├── pom.xml
+├── mvnw / mvnw.cmd
+└── src/main/
+    ├── java/com/argos/
+    │   ├── ArgosApplication.java        # Ponto de entrada (@SpringBootApplication)
+    │   ├── controller/
+    │   │   └── UsuarioController.java   # Camada REST
+    │   ├── dtos/
+    │   │   └── UsuarioRequest.java      # DTO de entrada (payload da API)
+    │   ├── entity/
+    │   │   └── Usuario.java             # Entidade JPA da tabela `usuario`
+    │   ├── repository/
+    │   │   └── UsuarioRepository.java   # JpaRepository<Usuario, Long>
+    │   └── service/
+    │       ├── UsuarioService.java      # Criação do usuário e geração do token
+    │       └── EmailService.java        # Montagem e envio do e-mail via SMTP
+    └── resources/
+        └── application.properties       # Banco, e-mail e porta
 ```
 
-Arquitetura em camadas clássica (Controller → Service → Repository), sem uso de DTO de saída (mapper) nem de camada de validação (Bean Validation) no momento.
+Arquitetura em camadas (Controller → Service → Repository), sem DTO de saída e sem validação de entrada (Bean Validation).
 
 ---
 
 ## 4. Modelo de dados
 
+Este serviço **não cria tabelas** (`spring.jpa.hibernate.ddl-auto=none`). Ele usa a tabela `usuario` do banco `argos_db`, **a mesma do `web-data-viz`**, criada pelo script de tabelas daquele repositório (ou pelo `database-scripts`).
+
 ### Entidade `Usuario` (tabela `usuario`)
 
-| Campo | Tipo | Coluna | Observações |
-|---|---|---|---|
-| `id` | `Long` | `id` | PK, `GenerationType.IDENTITY` |
-| `empresa_id` | `Long` | `empresa_id` | FK lógica para a empresa (sem `@ManyToOne` mapeado — armazenado como escalar) |
-| `gestor_id` | `Long` | `gestor_id` | FK lógica para o gestor responsável (idem) |
-| `email` | `String` | `email` | E-mail do usuário a ser cadastrado |
-| `cargo` | `String` | `cargo` | Cargo/função do usuário |
-| `token` | `String` | `token` | Token de verificação gerado no momento da criação |
+A entidade mapeia só as colunas que este serviço preenche:
 
-> `spring.jpa.hibernate.ddl-auto=none` — o schema **não é gerado automaticamente** pelo Hibernate. A tabela `usuario` precisa existir previamente no banco `argos_db`, criada via script/migração manual.
+| Campo Java | Coluna | Observações |
+|---|---|---|
+| `id` | `id` | Chave primária, `GenerationType.IDENTITY` |
+| `fk_empresa_fornecedora` | `fk_empresa_fornecedora` | **Sempre `1`** (a fornecedora Cisco), fixo no `UsuarioService` |
+| `gestor_id` | `gestor_id` | Quem convidou, vem do payload |
+| `email` | `email` | E-mail do convidado |
+| `cargo` | `cargo` | `gerente` ou `analista`, vem do payload |
+| `token` | `token` | Token de acesso gerado no momento da criação |
+
+As demais colunas da tabela (`nome`, `senha_hash`, `ativo`, `criacao`) **não são mapeadas aqui**: o `nome` e a `senha_hash` são preenchidos depois, quando a pessoa conclui o cadastro no `web-data-viz`, e `ativo` e `criacao` recebem os valores padrão do banco.
+
+> No script de tabelas do `web-data-viz`, `nome` é `NOT NULL` e não tem valor padrão. Como este serviço não envia `nome` no `INSERT`, um MySQL em modo estrito recusa a gravação. Se a criação de usuário falhar com `Field 'nome' doesn't have a default value`, confira a definição da coluna no seu banco.
 
 ### DTO `UsuarioRequest` (payload de entrada)
 
 ```json
 {
-  "cargo": "string",
-  "email": "string",
-  "gestorId": 1,
-  "empresaId": 1
+  "email": "usuario@empresa.com",
+  "cargo": "analista",
+  "gestor_id": 3
 }
 ```
 
-O campo `id` está presente no código, porém comentado (`//private Long id;`) — não é aceito no payload atual.
+O nome do campo é `gestor_id`, com sublinhado, como o `web-data-viz` envia. O `empresaId` não é mais aceito: a empresa fornecedora é fixa.
 
 ---
 
@@ -87,132 +147,226 @@ O campo `id` está presente no código, porém comentado (`//private Long id;`) 
 
 ### `POST /usuarios/criar-usuario`
 
-Cria um novo usuário e dispara o e-mail de verificação.
+Cria um usuário pendente e dispara o e-mail com o token.
 
 **Request body**
 
 ```json
 {
-  "cargo": "Analista de Redes",
   "email": "usuario@empresa.com",
-  "gestorId": 3,
-  "empresaId": 1
+  "cargo": "analista",
+  "gestor_id": 3
 }
 ```
 
 **Comportamento**
+
 1. Recebe o `UsuarioRequest`.
-2. Gera um token alfanumérico aleatório de 16 caracteres (`UsuarioService.gerarTokenAleatorio()`), a partir do conjunto `A–Z0–9`.
-3. Instancia a entidade `Usuario`, associando `cargo`, `email`, `empresa_id`, `gestor_id` e o `token` gerado.
-4. Persiste o usuário via `UsuarioRepository.save()` — o token já é salvo no banco **antes** da confirmação de entrega do e-mail.
-5. Invoca `EmailService.enviarEmail(usuario, token)`, que monta o corpo HTML do e-mail e o envia via SMTP.
+2. Gera um token aleatório de **16 caracteres** (`A–Z` e `0–9`) em `UsuarioService.gerarTokenAleatorio()`.
+3. Monta a entidade `Usuario` com `cargo`, `email`, `gestor_id`, `fk_empresa_fornecedora = 1` e o token.
+4. Grava com `UsuarioRepository.save()`. O token é salvo **antes** de o e-mail ser enviado.
+5. Chama `EmailService.enviarEmail(usuario, token)`, que monta o HTML e envia pelo SMTP.
 
-**Resposta atual**
+**Resposta**
 
-O método do controller é `void` e não define `@ResponseStatus`/`ResponseEntity`, portanto a resposta HTTP padrão é **`200 OK` sem corpo**, mesmo em caso de falha no envio do e-mail (a exceção de `MessagingException` é apenas logada via `printStackTrace()`, não propagada). Ver seção 8.
+O método do controller é `void`, então a resposta é **`200 OK` sem corpo**, inclusive quando o envio do e-mail falha (a exceção é só impressa no console). Um erro ao gravar no banco gera `500`.
 
-Não há tratamento de erro para e-mail duplicado, `empresaId`/`gestorId` inexistentes ou payload inválido.
+Não há tratamento para e-mail duplicado, `gestor_id` inexistente ou payload incompleto. Nos fluxos normais, o `web-data-viz` já confere se o e-mail existe antes de chamar.
+
+O controller libera CORS para qualquer origem (`@CrossOrigin(origins = "*")`) e **não exige autenticação**.
 
 ---
 
 ## 6. Serviço de e-mail (`EmailService`)
 
-- Utiliza a API **Jakarta Mail** diretamente (não o `JavaMailSender` do Spring, apesar da dependência `spring-boot-starter-mail` estar declarada).
-- Autenticação SMTP feita via `Authenticator`/`PasswordAuthentication`, com host, porta (587) e STARTTLS configurados via `java.util.Properties`.
-- **Credenciais do remetente estão hardcoded na classe** (`user` e `password` como `final String`), e não lidas de `application.properties`/variáveis de ambiente — apesar de `application.properties` já conter chaves equivalentes (`spring.mail.*`) que não são efetivamente utilizadas por essa implementação. Isso é uma inconsistência a ser corrigida (ver seção 8).
-- O corpo do e-mail é um template HTML embutido via *text block* Java (`"""..."""`), com:
-  - Header com logo do Argos (carregada de `raw.githubusercontent.com/Grupo-9-Projeto/site-institucional`).
-  - Bloco de destaque (`token-box`) exibindo o token de verificação.
-  - Placeholder `${tokenAcesso}` substituído via `String.replace()` (não é um engine de template real).
-- Assunto fixo: **"Código de verificação de cadastro - Argos"**.
-- Remetente exibido como **"Argos"** (`argos.techn@gmail.com`).
+- Usa a API **Jakarta Mail** diretamente (`Session` e `Transport`), apenas com o `MimeMessageHelper` do Spring para montar a mensagem. Não usa o `JavaMailSender`.
+- Conexão SMTP em `smtp.gmail.com`, porta `587`, com `STARTTLS` e autenticação.
+- **O usuário e a senha do SMTP estão escritos na própria classe** e não vêm do `application.properties`. As chaves `spring.mail.*` do arquivo de propriedades não têm efeito hoje.
+- Remetente exibido como **"Argos"**. Assunto fixo: **"Código de verificação de cadastro - Argos"**.
+- O corpo é um HTML em *text block*, com cabeçalho (logo), caixa de destaque com o token e instruções. O token entra por `String.replace` no marcador `${tokenAcesso}`.
+- A logo do cabeçalho é carregada de `raw.githubusercontent.com`, do repositório `site-institucional`. Sem internet ou sem acesso ao GitHub, o e-mail aparece sem a imagem.
+- Se o envio falhar (`MessagingException`), o erro só vai para o console. O usuário continua gravado e o chamador recebe `200`.
 
 ---
 
-## 7. Configuração (`application.properties`)
+## 7. Configuração
+
+A configuração fica em `src/main/resources/application.properties`:
 
 ```properties
 spring.application.name=argos
 
-spring.datasource.url=jdbc:mysql://localhost:3306/argos_db
-spring.datasource.username=argos_user
-spring.datasource.password=sptech
+# Banco de dados
+spring.datasource.url=jdbc:mysql://localhost:3306/argos_db?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+spring.datasource.username=SEU_USUARIO
+spring.datasource.password=SUA_SENHA
 
 spring.jpa.hibernate.ddl-auto=none
 spring.jpa.show-sql=true
 
+# Servidor de e-mail (hoje sem efeito, veja a seção 6)
 spring.mail.host=smtp.gmail.com
 spring.mail.port=587
 spring.mail.username=seu-email@gmail.com
-spring.mail.password=sua-senha-de-app
+spring.mail.password=SUA_SENHA_DE_APP
 spring.mail.properties.mail.smtp.auth=true
 spring.mail.properties.mail.smtp.starttls.enable=true
 
 server.port=3333
 ```
 
-> ⚠️ As chaves `spring.mail.*` acima **não têm efeito hoje**, pois `EmailService` não usa o `JavaMailSender`/`spring.mail.*` — a autenticação é feita com credenciais fixas na classe. Para colocar o serviço em produção com segurança, essas credenciais devem migrar para variáveis de ambiente (ex.: `SPRING_MAIL_USERNAME`, `SPRING_MAIL_PASSWORD`) e o `EmailService` deve passar a consumi-las (via `@Value` ou injeção do `JavaMailSender`), removendo qualquer segredo do código-fonte.
+| Propriedade | Descrição |
+|---|---|
+| `spring.datasource.*` | Conexão com o `argos_db`. Use o mesmo banco do `web-data-viz` |
+| `spring.jpa.hibernate.ddl-auto` | `none`: o schema não é criado nem alterado pelo Hibernate |
+| `spring.jpa.show-sql` | Mostra o SQL no console (útil no desenvolvimento) |
+| `spring.mail.*` | Reservado para o envio de e-mail. **Não é lido pelo `EmailService` atual** |
+| `server.port` | Porta do serviço. O `web-data-viz` espera `3333` |
+
+> O `application.properties` contém senhas. Não publique o arquivo preenchido. Para trocar valores sem editar o arquivo, use variáveis de ambiente (`SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`).
 
 ---
 
-## 8. Pontos em aberto e dívidas técnicas
+## 8. Como executar
 
-Registrados aqui para rastreabilidade — refletem o estado atual do código, não requisitos formais:
+### Pré-requisitos
 
-- **Sem endpoint de confirmação do token**: hoje o sistema gera e envia o token, mas não há rota (`/usuarios/confirmar-cadastro` ou similar) para validá-lo e efetivar o cadastro.
-- **Credenciais SMTP hardcoded** em `EmailService` — risco de segurança; devem ser externalizadas.
-- **Erro de e-mail silencioso**: falha no envio (`MessagingException`) é apenas impressa no console (`printStackTrace()`), sem rollback do usuário já persistido nem retorno de erro ao cliente da API.
-- **Sem Bean Validation** no `UsuarioRequest` (`@NotBlank`, `@Email`, etc.) — payloads inválidos ou incompletos não são rejeitados antes da persistência.
-- **Sem tratamento de duplicidade** de e-mail (não há `unique` na coluna nem verificação prévia).
-- **Import não utilizado/indevido** em `UsuarioController`: `org.apache.catalina.User` (dependência de Tomcat, sem relação com o domínio — deve ser removido).
-- **Token sem expiração**: o campo `token` não possui TTL nem timestamp de geração; não há como invalidar um token antigo.
-- **`UsuarioService.saveUser()`** é um método público não utilizado pelo fluxo atual (persistência direta sem geração de token/envio de e-mail) — possivelmente resquício de refatoração.
-- **DDL manual**: como `ddl-auto=none`, a criação/evolução do schema da tabela `usuario` depende de script externo, que não está versionado neste repositório.
+- Java 21 (ou Docker)
+- MySQL 8 com o `argos_db` criado e a tabela `usuario` existente (script do `web-data-viz` ou do `database-scripts`)
+- Uma conta Gmail com **senha de app** para o envio dos e-mails
+- Para testar o fluxo completo, o `web-data-viz` rodando
 
----
-
-## 9. Como executar localmente
-
-**Pré-requisitos**: Java 21, Maven (ou usar o wrapper `./mvnw`), instância MySQL acessível.
+### Passo a passo
 
 ```bash
-# 1. Criar o banco e o usuário no MySQL
-CREATE DATABASE argos_db;
-CREATE USER 'argos_user'@'localhost' IDENTIFIED BY 'sptech';
-GRANT ALL PRIVILEGES ON argos_db.* TO 'argos_user'@'localhost';
+# 1. Clone o repositório
+git clone https://github.com/Grupo-9-Projeto/java-spring-email.git
+cd java-spring-email
 
-# 2. Criar a tabela `usuario` manualmente (ddl-auto=none)
-CREATE TABLE usuario (
-  id BIGINT AUTO_INCREMENT PRIMARY KEY,
-  empresa_id BIGINT,
-  gestor_id BIGINT,
-  email VARCHAR(255),
-  cargo VARCHAR(255),
-  token VARCHAR(255)
-);
+# 2. Ajuste src/main/resources/application.properties (banco e porta)
 
-# 3. Build
-./mvnw clean package
-
-# 4. Executar
-java -jar target/argos-0.0.1-SNAPSHOT.jar
-# ou
+# 3. Execute (Windows: .\mvnw.cmd spring-boot:run)
 ./mvnw spring-boot:run
 ```
 
-A aplicação sobe em `http://localhost:3333`.
+Para gerar o `.jar` e rodar sem o Maven:
 
-**Teste rápido do endpoint:**
+```bash
+./mvnw clean package -DskipTests
+java -jar target/argos-0.0.1-SNAPSHOT.jar
+```
+
+O serviço sobe em `http://localhost:3333`.
+
+### Teste rápido
+
+O `gestor_id` precisa ser o `id_usuario` de um usuário que já exista (por exemplo, o super admin, de `id = 1`):
 
 ```bash
 curl -X POST http://localhost:3333/usuarios/criar-usuario \
   -H "Content-Type: application/json" \
   -d '{
-        "cargo": "Analista NOC",
         "email": "teste@exemplo.com",
-        "gestorId": 1,
-        "empresaId": 1
+        "cargo": "analista",
+        "gestor_id": 1
       }'
 ```
 
-Se as credenciais SMTP estiverem válidas, o usuário informado em `email` receberá a mensagem com o token de verificação.
+A resposta é `200` sem corpo. Se o SMTP estiver configurado, o e-mail chega com o token, e a linha aparece na tabela `usuario`:
+
+```sql
+SELECT id_usuario, email, cargo, gestor_id, token, ativo FROM usuario WHERE email = 'teste@exemplo.com';
+```
+
+No console, `Sucesso!` indica que o e-mail foi enviado.
+
+---
+
+## 9. Docker
+
+O `Dockerfile` compila o projeto na própria imagem e roda o `.jar` em `amazoncorretto:21-alpine`, com o fuso `America/Sao_Paulo`.
+
+```bash
+docker build -t argos-email .
+
+docker run -d --name argos-email -p 3333:3333 \
+  -e SPRING_DATASOURCE_URL="jdbc:mysql://<host-do-mysql>:3306/argos_db?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC" \
+  -e SPRING_DATASOURCE_USERNAME=<usuario> \
+  -e SPRING_DATASOURCE_PASSWORD=<senha> \
+  argos-email
+```
+
+Pontos de atenção:
+
+- **A porta do `EXPOSE` está errada.** O `Dockerfile` declara `EXPOSE 8082`, mas o serviço escuta em `3333`. Publique a porta real (`-p 3333:3333`) e corrija o `EXPOSE`.
+- **`localhost` no container é o próprio container.** Use o endereço real do MySQL (ou `host.docker.internal` no Docker Desktop).
+- O `web-data-viz` chama `http://localhost:3333`. Se ele também rodar em container, esse endereço não alcança este serviço (veja a [seção 11](#11-pontos-em-aberto-e-dívidas-técnicas)).
+- **Segredos dentro da imagem:** o `.dockerignore` não exclui o `application.properties`, e a senha do SMTP está no código-fonte. Ambos vão para a imagem. Não publique essa imagem em um registro público.
+
+---
+
+## 10. Problemas comuns
+
+| Sintoma | Causa provável | Solução |
+|---|---|---|
+| A resposta é `200`, mas o e-mail não chega | Falha no SMTP (só aparece no console), senha de app inválida ou revogada, e-mail na caixa de spam | Veja o console do serviço e confira a conta do Gmail |
+| `AuthenticationFailedException` no console | Credenciais do Gmail recusadas | Gere uma nova senha de app e atualize o `EmailService` |
+| `Field 'nome' doesn't have a default value` | A coluna `nome` é `NOT NULL` no banco e o serviço não preenche | Ajuste a coluna ou o serviço (seção 4) |
+| `Cannot add or update a child row ... fk_usuario_gestor` | `gestor_id` não existe na tabela `usuario` | Envie o `id_usuario` de um usuário existente |
+| `Table 'argos_db.usuario' doesn't exist` | Tabelas não criadas (`ddl-auto=none`) | Rode o script de tabelas do `web-data-viz` ou do `database-scripts` |
+| `Communications link failure` ao subir | MySQL fora do ar ou URL errada | Confira o host, a porta e o `spring.datasource.url` |
+| `web-data-viz` responde `502` ao criar analista | Este serviço fora do ar ou em outra porta | Suba o serviço na porta `3333` |
+| Convite de gerente devolve o token na resposta | O `web-data-viz` não alcançou este serviço e usou o plano B | Suba o serviço e convide de novo, ou entregue o token manualmente |
+| E-mail chega sem a logo | O cliente de e-mail bloqueou imagens ou não alcançou o GitHub | Habilite as imagens; a logo vem do repositório `site-institucional` |
+| A porta publicada no Docker não responde | Publicou `8082` (do `EXPOSE`) em vez de `3333` | Use `-p 3333:3333` |
+
+---
+
+## 11. Pontos em aberto e dívidas técnicas
+
+Refletem o estado atual do código, não requisitos formais.
+
+**Segurança**
+
+- **Senha do SMTP escrita no código:** o usuário e a senha de app do Gmail estão no `EmailService.java` e foram versionados. Revogue essa senha de app, gere outra e passe a lê-la de variável de ambiente.
+- **Endpoint sem autenticação:** qualquer um que alcance a porta `3333` pode criar usuários e disparar e-mails. Hoje o serviço depende de ficar acessível só para o `web-data-viz`.
+- **CORS aberto:** `@CrossOrigin(origins = "*")` no controller.
+- **Token gerado com `java.util.Random`:** o token é uma credencial de acesso e deve vir de `SecureRandom`.
+- **Token sem expiração:** não há data de geração nem validade, e não há como invalidar um token antigo.
+- **Senha do banco e e-mail no `application.properties`:** o arquivo está versionado com valores de desenvolvimento; use variáveis de ambiente.
+
+**Funcionamento**
+
+- **Erro de e-mail silencioso:** falha no envio só é impressa no console, sem desfazer o usuário gravado e sem avisar o chamador (resposta `200`).
+- **Usuário pendente já nasce ativo:** o serviço não define `ativo`, e a coluna tem padrão `TRUE`. O plano B do `web-data-viz` cria o usuário pendente com `ativo = 0`. Vale alinhar os dois.
+- **Empresa fixa:** `fk_empresa_fornecedora` está sempre `1` no `UsuarioService`.
+- **Sem Bean Validation:** `@NotBlank` e `@Email` não são aplicados ao `UsuarioRequest`.
+- **Sem tratamento de e-mail duplicado** neste serviço (a conferência é feita pelo `web-data-viz`).
+- **Endereço do serviço fixo no chamador:** o `web-data-viz` usa `http://localhost:3333`, o que não funciona com os dois em containers separados.
+- **`UsuarioRequest` com nome `gestor_id`:** foge da convenção Java (`gestorId`). Mudar exige mudar o `web-data-viz` junto.
+- **`UsuarioService.saveUser()`** é público e não é usado pelo fluxo atual.
+- **Import indevido** no `UsuarioController`: `org.apache.catalina.User`, sem uso.
+- **Dependência repetida:** o `pom.xml` declara `spring-boot-starter-web` e `spring-boot-starter-webmvc`.
+- **`EXPOSE 8082` no Dockerfile** não bate com `server.port=3333`.
+- **Sem testes automatizados** além do teste de contexto gerado pelo Spring.
+- **Sem endpoint de confirmação aqui:** a confirmação do token existe, mas no `web-data-viz` (`POST /usuarios/cadastrar`).
+
+**Ideias de evolução**
+
+- Mover as credenciais do SMTP para variáveis de ambiente e usar o `JavaMailSender` com `spring.mail.*`.
+- Trocar `Random` por `SecureRandom` e guardar a data de geração do token, com validade.
+- Proteger o endpoint com um segredo compartilhado com o `web-data-viz` e restringir o CORS.
+- Devolver status de erro (por exemplo `502`) quando o e-mail não puder ser enviado, ou enviar de forma assíncrona com nova tentativa.
+- Tornar o endereço deste serviço configurável no `web-data-viz`.
+
+---
+
+## 12. Repositórios relacionados
+
+| Repositório | Papel |
+|---|---|
+| [web-data-viz](https://github.com/Grupo-9-Projeto/web-data-viz) | Back-end que chama este serviço e valida o token no cadastro |
+| [site-institucional](https://github.com/Grupo-9-Projeto/site-institucional) | Front-end com a tela de cadastro (e fonte da logo usada no e-mail) |
+| [java-jira](https://github.com/Grupo-9-Projeto/java-jira) | Alertas de hardware e chamados no Jira |
+| [monitoring-scripts](https://github.com/Grupo-9-Projeto/monitoring-scripts) | Coleta as métricas e roda o ETL |
+| `database-scripts` | Scripts SQL do banco `argos_db` |
